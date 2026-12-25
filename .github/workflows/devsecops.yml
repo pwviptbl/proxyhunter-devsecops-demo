@@ -48,7 +48,7 @@ jobs:
 
       - name: Publicar SARIF do Gitleaks
         if: always() && hashFiles('reports/gitleaks.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: reports/gitleaks.sarif
           category: gitleaks
@@ -68,7 +68,7 @@ jobs:
 
       - name: Publicar SARIF do Semgrep
         if: always() && hashFiles('reports/semgrep.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: reports/semgrep.sarif
           category: semgrep
@@ -93,7 +93,7 @@ jobs:
 
       - name: Publicar SARIF do Trivy
         if: always() && hashFiles('reports/trivy.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: reports/trivy.sarif
           category: trivy
@@ -140,7 +140,7 @@ jobs:
 
       - name: Publicar SARIF do ProxyHunter no GitHub Code Scanning
         if: always() && hashFiles('reports/dast.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: reports/dast.sarif
           category: proxyhunter-dast
