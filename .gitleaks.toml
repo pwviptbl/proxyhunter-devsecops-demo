@@ -1,0 +1,10 @@
+title = "ProxyHunter DevSecOps Demo - Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "demo-hardcoded-api-token"
+description = "Token fictício de demonstração DevSecOps exposto no repositório"
+regex = '''PXH_DEMO_SECRET_[A-Za-z0-9]{12,}'''
+tags = ["demo", "secret"]

@@ -1,0 +1,189 @@
+name: DevSecOps Demo Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      enforce_gate:
+        description: "Falhar o workflow quando algum scanner detectar problemas (true/false)"
+        required: false
+        default: "true"
+        type: string
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  devsecops-pipeline:
+    name: Gitleaks + Semgrep + Trivy + Build + ProxyHunter DAST/RBAC
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preparar diretório de relatórios
+        run: mkdir -p reports
+
+      # ── 1. SECRETS (Gitleaks) ───────────────────────────────────────────
+      - name: 1. Gitleaks (Detecção de Segredos)
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/repo" -w /repo \
+            zricethezav/gitleaks:latest detect \
+            --source /repo \
+            --config /repo/.gitleaks.toml \
+            --report-format sarif \
+            --report-path /repo/reports/gitleaks.sarif \
+            --verbose
+
+      - name: Publicar SARIF do Gitleaks
+        if: always() && hashFiles('reports/gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/gitleaks.sarif
+          category: gitleaks
+
+      # ── 2. SAST (Semgrep) ───────────────────────────────────────────────
+      - name: 2. Semgrep (Análise Estática - SAST)
+        id: semgrep
+        continue-on-error: true
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/src" -w /src \
+            semgrep/semgrep:latest semgrep scan \
+            --config p/python \
+            --config p/flask \
+            --error \
+            --sarif --output reports/semgrep.sarif \
+            app/
+
+      - name: Publicar SARIF do Semgrep
+        if: always() && hashFiles('reports/semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/semgrep.sarif
+          category: semgrep
+
+      # ── 3. BUILD + SCA / CONTAINER (Trivy) ──────────────────────────────
+      - name: 3. Build da imagem Docker da aplicação
+        run: docker build -t demo-app:ci .
+
+      - name: 3b. Trivy (Dependências, Dockerfile e Imagem)
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: demo-app:ci
+          format: sarif
+          output: reports/trivy.sarif
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+      - name: Publicar SARIF do Trivy
+        if: always() && hashFiles('reports/trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/trivy.sarif
+          category: trivy
+
+      # ── 4. SUBIR APP EFÊMERA + PROXYHUNTER DAST & RBAC (GHCR) ───────────
+      - name: 4. Subir aplicação efêmera no runner (127.0.0.1:5050)
+        run: |
+          docker run -d --rm --name demo-app --network host demo-app:ci
+          curl --retry 25 --retry-delay 1 --retry-connrefused -sSf http://127.0.0.1:5050/ > /dev/null
+          echo "Aplicação de demo respondendo em http://127.0.0.1:5050"
+
+      - name: 4b. ProxyHunter DAST (via GitHub Action + imagem GHCR)
+        id: proxyhunter_dast
+        continue-on-error: true
+        uses: pwviptbl/ProxyHunter@main
+        with:
+          target-url: http://127.0.0.1:5050
+          mode: docker
+          image: ghcr.io/pwviptbl/proxyhunter:latest
+          max-pages: "25"
+          max-forms: "10"
+          workers: "4"
+          graphql-url: http://127.0.0.1:5050/graphql
+          ignore-file: security/.proxyhunter-ignore.json
+          project: reports/dast.pxh
+          report-md: reports/dast.md
+          sarif: reports/dast.sarif
+          junit: reports/dast-junit.xml
+          fail-on: High
+          step-summary: "true"
+
+      - name: 4c. ProxyHunter RBAC Policy Check (via imagem GHCR)
+        id: proxyhunter_rbac
+        continue-on-error: true
+        run: |
+          docker run --rm --network host \
+            -u "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -w /workspace \
+            ghcr.io/pwviptbl/proxyhunter:latest \
+            check rbac \
+            --policy-file security/rbac_policy.json \
+            --report-md reports/rbac.md
+
+      - name: Publicar SARIF do ProxyHunter no GitHub Code Scanning
+        if: always() && hashFiles('reports/dast.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: reports/dast.sarif
+          category: proxyhunter-dast
+
+      - name: Anexar relatório RBAC ao Job Summary
+        if: always() && hashFiles('reports/rbac.md') != ''
+        run: cat reports/rbac.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Salvar todos os relatórios (.pxh, .md, .sarif, JUnit)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devsecops-reports
+          path: reports/
+
+      - name: Encerrar aplicação efêmera
+        if: always()
+        run: docker rm -f demo-app || true
+
+      # ── 5. SECURITY GATE CONSOLIDADO ────────────────────────────────────
+      - name: 5. Resumo Consolidado e Security Gate
+        if: always()
+        env:
+          OUT_GITLEAKS: ${{ steps.gitleaks.outcome }}
+          OUT_SEMGREP: ${{ steps.semgrep.outcome }}
+          OUT_TRIVY: ${{ steps.trivy.outcome }}
+          OUT_DAST: ${{ steps.proxyhunter_dast.outcome }}
+          OUT_RBAC: ${{ steps.proxyhunter_rbac.outcome }}
+          ENFORCE_GATE: ${{ github.event.inputs.enforce_gate || 'true' }}
+        run: |
+          badge() {
+            if [ "$1" = "success" ]; then echo "✅ PASS"; else echo "❌ FINDINGS / BLOCKED"; fi
+          }
+          {
+            echo "## 🛡️ Resumo do Pipeline DevSecOps"
+            echo ""
+            echo "| Etapa | Ferramenta | Camada | Resultado |"
+            echo "|---|---|---|---|"
+            echo "| 1 | **Gitleaks** | Secrets | $(badge "$OUT_GITLEAKS") |"
+            echo "| 2 | **Semgrep** | SAST (Código) | $(badge "$OUT_SEMGREP") |"
+            echo "| 3 | **Trivy** | SCA / Imagem Docker | $(badge "$OUT_TRIVY") |"
+            echo "| 4 | **ProxyHunter DAST** | DAST (Runtime + Postura) | $(badge "$OUT_DAST") |"
+            echo "| 5 | **ProxyHunter RBAC** | Conformidade de Acesso | $(badge "$OUT_RBAC") |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$ENFORCE_GATE" = "true" ]; then
+            if [ "$OUT_GITLEAKS" != "success" ] || [ "$OUT_SEMGREP" != "success" ] || [ "$OUT_TRIVY" != "success" ] || [ "$OUT_DAST" != "success" ] || [ "$OUT_RBAC" != "success" ]; then
+              echo "❌ Security Gate bloqueou o pipeline: uma ou mais ferramentas encontraram vulnerabilidades."
+              exit 1
+            fi
+          fi

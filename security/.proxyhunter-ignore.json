@@ -1,0 +1,9 @@
+{
+  "rules": [
+    {
+      "type": "Missing Security Header",
+      "url_pattern": "http://127.0.0.1*",
+      "reason": "Ambiente efêmero HTTP local no runner CI (sem TLS/HSTS)."
+    }
+  ]
+}
